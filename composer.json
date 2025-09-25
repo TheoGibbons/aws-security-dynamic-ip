@@ -1,0 +1,13 @@
+{
+  "name": "aws-security-dynamic-ip/updater",
+  "description": "Update AWS EC2 security group rules to your current external IP",
+  "require": {
+    "php": "^8.0",
+    "aws/aws-sdk-php": "^3.300"
+  },
+  "autoload": {
+    "psr-4": {
+      "": "src/"
+    }
+  }
+}

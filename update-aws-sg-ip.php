@@ -1,0 +1,255 @@
+<?php
+// Update AWS Security Group rules to current external IP
+// Usage: php update-aws-sg-ip.php
+
+// Ensure browser requests get plain text output
+$isCli = (PHP_SAPI === 'cli' || PHP_SAPI === 'phpdbg');
+if (!$isCli) {
+    header('Content-Type: text/plain; charset=utf-8');
+}
+
+require __DIR__ . '/vendor/autoload.php';
+
+use \Aws\Ec2\Ec2Client;
+use \Aws\Exception\AwsException;
+
+$config = require(__DIR__ . DIRECTORY_SEPARATOR . '.env.php');
+
+$requiredBase = ['AWS_ID', 'AWS_SECRET'];
+foreach ($requiredBase as $key) {
+    if (!array_key_exists($key, $config) || !$config[$key]) {
+        echo "Missing or empty config value: {$key}" . PHP_EOL;
+        exit(1);
+    }
+}
+
+// Resolve current public IPs
+require_once __DIR__ . '/src/IpResolver.php';
+$ipv4 = \IpResolver::getPublicIpv4();
+
+if (!$ipv4) {
+    echo "Could not determine current public IPv4. Check your internet connection." . PHP_EOL;
+    exit(1);
+}
+
+$ipv4Cidr = $ipv4 . '/32';
+
+echo "Detected IPs:" . PHP_EOL;
+echo "  IPv4: {$ipv4Cidr}" . PHP_EOL;
+
+// Determine region -> rule IDs mapping (REGION_RULES required)
+$regionsMap = [];
+if (!isset($config['REGION_RULES']) || !is_array($config['REGION_RULES']) || empty($config['REGION_RULES'])) {
+    echo "Missing or empty REGION_RULES in configuration." . PHP_EOL;
+    exit(1);
+}
+foreach ($config['REGION_RULES'] as $region => $ids) {
+    if (!is_string($region) || $region === '') continue;
+    if (!is_array($ids) || empty($ids)) continue;
+    $ids = array_values(array_unique(array_map('strval', $ids)));
+    if ($ids) $regionsMap[$region] = $ids;
+}
+
+if (!$regionsMap) {
+    echo "No valid region/rule mappings found in REGION_RULES." . PHP_EOL;
+    exit(1);
+}
+
+$totals = [
+    'updated'   => 0,
+    'unchanged' => 0,
+    'skipped'   => 0,
+    'missing'   => 0,
+];
+$allSkipped = [];
+$allUnchanged = [];
+$allUpdated = [];
+$allMissingByRegion = [];
+
+$now = (new DateTimeImmutable('now'));
+$nowStr = $now->format('Y-m-d H:i');
+
+foreach ($regionsMap as $region => $ruleIds) {
+    echo PHP_EOL . "== Region {$region} ==" . PHP_EOL;
+
+    // Init EC2 client for this region
+    $ec2 = new Ec2Client([
+        'version'     => 'latest',
+        'region'      => $region,
+        'credentials' => [
+            'key'    => $config['AWS_ID'],
+            'secret' => $config['AWS_SECRET'],
+        ],
+    ]);
+
+    // 1) Describe the rules to know which GroupId and whether IPv4
+    $described = [];
+    $missing = [];
+    try {
+        foreach (array_chunk($ruleIds, 100) as $part) {
+            $resp = $ec2->describeSecurityGroupRules([
+                'SecurityGroupRuleIds' => $part,
+            ]);
+            foreach ($resp->get('SecurityGroupRules') as $r) {
+                $described[$r['SecurityGroupRuleId']] = $r;
+            }
+        }
+    } catch (AwsException $e) {
+        echo "Error describing security group rules in {$region}: " . $e->getAwsErrorMessage() . PHP_EOL;
+        // Can't proceed in this region
+        $allMissingByRegion[$region] = $ruleIds;
+        $totals['missing'] += count($ruleIds);
+        continue;
+    }
+
+    foreach ($ruleIds as $rid) {
+        if (!isset($described[$rid])) $missing[] = $rid;
+    }
+    if ($missing) {
+        echo "Warning: Some rule IDs were not found in {$region}: " . implode(', ', $missing) . PHP_EOL;
+        $allMissingByRegion[$region] = ($allMissingByRegion[$region] ?? []);
+        $allMissingByRegion[$region] = array_values(array_unique(array_merge($allMissingByRegion[$region], $missing)));
+        $totals['missing'] += count($missing);
+    }
+
+    // 2) Build updates grouped by GroupId
+    $updatesByGroup = [];
+    $skipped = [];
+    $unchanged = [];
+
+    foreach ($described as $rid => $r) {
+        $groupId = $r['GroupId'];
+        $isEgress = $r['IsEgress'] ?? false;
+        if ($isEgress) {
+            $skipped[$rid] = 'egress rule (skipped)';
+            continue;
+        }
+
+        $useIpv4 = isset($r['CidrIpv4']) && $r['CidrIpv4'] !== '';
+        if (!$useIpv4) {
+            $skipped[$rid] = 'not an IPv4 CIDR rule (likely IPv6 or reference)';
+            continue;
+        }
+
+        $currentCidr = $r['CidrIpv4'];
+
+        if ($ipv4Cidr === $currentCidr) {
+            $unchanged[] = $rid;
+            continue;
+        }
+
+        $newDesc = "Theo (updated {$nowStr})";
+
+        $sgRule = [
+            'SecurityGroupRuleId' => $rid,
+            'SecurityGroupRule'   => array_filter([
+                'IpProtocol'  => $r['IpProtocol'] ?? null,
+                'FromPort'    => $r['FromPort'] ?? null,
+                'ToPort'      => $r['ToPort'] ?? null,
+                'CidrIpv4'    => $ipv4Cidr,
+                'Description' => $newDesc,
+            ], fn($v) => $v !== null)
+        ];
+
+        $updatesByGroup[$groupId][] = $sgRule;
+    }
+
+    if (!$updatesByGroup) {
+        echo "No rules require updating. " . (count($unchanged) ? "(" . count($unchanged) . " unchanged)" : '') . PHP_EOL;
+        if ($skipped) {
+            echo "Skipped " . count($skipped) . " rule(s):" . PHP_EOL;
+            foreach ($skipped as $rid => $reason) {
+                echo "  {$rid}: {$reason}" . PHP_EOL;
+            }
+        }
+        $totals['unchanged'] += count($unchanged);
+        $totals['skipped'] += count($skipped);
+        $allUnchanged = array_merge($allUnchanged, $unchanged);
+        foreach ($skipped as $rid => $reason) {
+            $allSkipped[$rid] = $reason;
+        }
+        // Move on to next region
+        continue;
+    }
+
+    // Show plan derived from $updatesByGroup
+    $totalPlanned = 0;
+    foreach ($updatesByGroup as $groupId => $updates) {
+        $totalPlanned += count($updates);
+    }
+    echo "Planned updates: " . $totalPlanned . PHP_EOL;
+    foreach ($updatesByGroup as $groupId => $updates) {
+        foreach ($updates as $u) {
+            $rid = $u['SecurityGroupRuleId'];
+            $from = $described[$rid]['CidrIpv4'] ?? '';
+            $to = $u['SecurityGroupRule']['CidrIpv4'] ?? '';
+            $ports = isset($described[$rid]['FromPort'], $described[$rid]['ToPort'])
+                ? ($described[$rid]['FromPort'] . '-' . $described[$rid]['ToPort'])
+                : '';
+            echo "  {$rid} (group {$groupId}): {$from} => {$to}" . ($ports ? " ports {$ports}" : '') . PHP_EOL;
+        }
+    }
+
+    // 3) Apply updates per group in small batches
+    $updated = [];
+    try {
+        foreach ($updatesByGroup as $groupId => $updates) {
+            foreach (array_chunk($updates, 20) as $batch) { // safe batch size
+                $ec2->modifySecurityGroupRules([
+                    'GroupId'            => $groupId,
+                    'SecurityGroupRules' => $batch,
+                ]);
+                foreach ($batch as $u) {
+                    $updated[] = $u['SecurityGroupRuleId'];
+                }
+            }
+        }
+    } catch (AwsException $e) {
+        echo "Failed to update one or more rules in {$region}: " . $e->getAwsErrorMessage() . PHP_EOL;
+        // continue to next region
+    }
+
+    echo "Updated " . count($updated) . " rule(s)." . PHP_EOL;
+    if ($updated) {
+        echo "  " . implode(', ', $updated) . PHP_EOL;
+    }
+    if ($skipped) {
+        echo "Skipped " . count($skipped) . " rule(s):" . PHP_EOL;
+        foreach ($skipped as $rid => $reason) {
+            echo "  {$rid}: {$reason}" . PHP_EOL;
+        }
+    }
+    if ($unchanged) {
+        echo "Unchanged " . count($unchanged) . " rule(s) already on current IP:" . PHP_EOL;
+        echo "  " . implode(', ', $unchanged) . PHP_EOL;
+    }
+
+    $totals['updated'] += count($updated);
+    $totals['unchanged'] += count($unchanged);
+    $totals['skipped'] += count($skipped);
+    $allUpdated = array_merge($allUpdated, $updated);
+    $allUnchanged = array_merge($allUnchanged, $unchanged);
+    foreach ($skipped as $rid => $reason) {
+        $allSkipped[$rid] = $reason;
+    }
+}
+
+// Final summary
+
+echo PHP_EOL . "== Summary ==" . PHP_EOL;
+echo "Updated:   {$totals['updated']}" . PHP_EOL;
+echo "Unchanged: {$totals['unchanged']}" . PHP_EOL;
+echo "Skipped:   {$totals['skipped']}" . PHP_EOL;
+echo "Missing:   {$totals['missing']}" . PHP_EOL;
+
+if ($totals['updated'] === 0 && $totals['unchanged'] === 0 && $totals['skipped'] === 0) {
+    // If everything failed or nothing processed, signal failure
+    if (!empty($allMissingByRegion)) {
+        foreach ($allMissingByRegion as $region => $ids) {
+            echo "No rules processed in {$region}. Missing or errors for: " . implode(', ', $ids) . PHP_EOL;
+        }
+    }
+    exit(1);
+}
+
+exit(0);
