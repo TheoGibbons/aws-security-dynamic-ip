@@ -3,7 +3,8 @@
   "description": "Update AWS EC2 security group rules to your current external IP",
   "require": {
     "php": "^8.0",
-    "aws/aws-sdk-php": "^3.300"
+    "aws/aws-sdk-php": "^3.300",
+    "ext-curl": "*"
   },
   "autoload": {
     "psr-4": {
