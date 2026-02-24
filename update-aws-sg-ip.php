@@ -8,6 +8,62 @@ if (!$isCli) {
     header('Content-Type: text/plain; charset=utf-8');
 }
 
+// Configure SSL/TLS certificate verification
+// The AWS SDK uses cURL which needs a CA bundle to verify HTTPS certificates
+$caBundle = null;
+
+// Try to find the CA bundle in common locations
+$possiblePaths = [
+    // OpenSSL default locations (common on Linux)
+    '/etc/ssl/certs/ca-certificates.crt',
+    '/etc/ssl/certs/ca-bundle.crt',
+    '/etc/pki/tls/certs/ca-bundle.crt',
+    '/etc/ssl/ca-bundle.pem',
+    // Windows and packaged PHP (curl uses this)
+    __DIR__ . '/vendor/guzzlehttp/guzzle/src/cacert.pem',
+    __DIR__ . '/cacert.pem',
+    // PHP built-in (if openssl.cafile is configured)
+    ini_get('openssl.cafile'),
+    ini_get('curl.cainfo'),
+];
+
+foreach ($possiblePaths as $path) {
+    if ($path && file_exists($path)) {
+        $caBundle = $path;
+        break;
+    }
+}
+
+// If no CA bundle found, we need to get one
+if (!$caBundle) {
+    echo "WARNING: No SSL CA certificate bundle found in common locations." . PHP_EOL;
+    echo "Attempting to download cacert.pem from Mozilla..." . PHP_EOL;
+
+    $cacertPath = __DIR__ . '/cacert.pem';
+    $cacertUrl = 'https://curl.se/ca/cacert.pem';
+
+    // Try to download the certificate bundle
+    $certData = @file_get_contents($cacertUrl, false, stream_context_create([
+        'ssl' => [
+            'verify_peer'      => false,
+            'verify_peer_name' => false,
+        ]
+    ]));
+
+    if ($certData && file_put_contents($cacertPath, $certData)) {
+        $caBundle = $cacertPath;
+        echo "Successfully downloaded and saved cacert.pem" . PHP_EOL;
+    } else {
+        echo "ERROR: Could not download CA certificate bundle." . PHP_EOL;
+        echo "Please install a CA certificate bundle on your system." . PHP_EOL;
+        echo "For Windows with PHP, download from: https://curl.se/ca/cacert.pem" . PHP_EOL;
+        echo "and place it in: " . __DIR__ . "/cacert.pem" . PHP_EOL;
+        exit(1);
+    }
+}
+
+echo "Using CA bundle: {$caBundle}" . PHP_EOL;
+
 require __DIR__ . '/vendor/autoload.php';
 
 use \Aws\Ec2\Ec2Client;
@@ -22,6 +78,9 @@ foreach ($requiredBase as $key) {
         exit(1);
     }
 }
+
+// Debug: Show that credentials are loaded
+echo "AWS Credentials loaded: AWS_ID=" . (substr($config['AWS_ID'], 0, 4) . '...') . PHP_EOL;
 
 // Resolve current public IPs
 require_once __DIR__ . '/src/IpResolver.php';
@@ -69,6 +128,41 @@ $allMissingByRegion = [];
 $now = (new DateTimeImmutable('now'));
 $nowStr = $now->format('Y-m-d H:i');
 
+// Test connection with first region to catch credentials/network issues early
+$testRegion = key($regionsMap);
+echo "Testing AWS connectivity with {$testRegion}..." . PHP_EOL;
+try {
+    $testEc2 = new Ec2Client([
+        'version'     => 'latest',
+        'region'      => $testRegion,
+        'credentials' => [
+            'key'    => $config['AWS_ID'],
+            'secret' => $config['AWS_SECRET'],
+        ],
+        'http' => [
+            'timeout'         => 30,
+            'connect_timeout' => 10,
+            'verify'          => $caBundle,
+        ],
+    ]);
+    // Try a simple test call
+    $testEc2->describeRegions(['MaxResults' => 1]);
+    echo "Successfully connected to AWS API." . PHP_EOL;
+} catch (AwsException $e) {
+    $errorMsg = $e->getAwsErrorMessage();
+    $errorCode = $e->getAwsErrorCode();
+    $exceptionMsg = $e->getMessage();
+    echo "FATAL: Failed to connect to AWS API:" . PHP_EOL;
+    echo "  Code: " . ($errorCode ?: 'unknown') . PHP_EOL;
+    echo "  Message: " . ($errorMsg ?: 'unknown') . PHP_EOL;
+    echo "  Exception: " . $exceptionMsg . PHP_EOL;
+    echo "Please check your AWS credentials and network connectivity." . PHP_EOL;
+    exit(1);
+} catch (Exception $e) {
+    echo "FATAL: Unexpected error connecting to AWS API: " . $e->getMessage() . PHP_EOL;
+    exit(1);
+}
+
 foreach ($regionsMap as $region => $ruleIds) {
     echo PHP_EOL . "== Region {$region} ==" . PHP_EOL;
 
@@ -79,6 +173,11 @@ foreach ($regionsMap as $region => $ruleIds) {
         'credentials' => [
             'key'    => $config['AWS_ID'],
             'secret' => $config['AWS_SECRET'],
+        ],
+        'http' => [
+            'timeout'         => 30,
+            'connect_timeout' => 10,
+            'verify'          => $caBundle,
         ],
     ]);
 
@@ -95,8 +194,19 @@ foreach ($regionsMap as $region => $ruleIds) {
             }
         }
     } catch (AwsException $e) {
-        echo "Error describing security group rules in {$region}: " . $e->getAwsErrorMessage() . PHP_EOL;
+        $errorMsg = $e->getAwsErrorMessage();
+        $errorCode = $e->getAwsErrorCode();
+        $exceptionMsg = $e->getMessage();
+        echo "Error describing security group rules in {$region}:" . PHP_EOL;
+        echo "  Code: " . ($errorCode ?: 'unknown') . PHP_EOL;
+        echo "  Message: " . ($errorMsg ?: 'unknown') . PHP_EOL;
+        echo "  Exception: " . $exceptionMsg . PHP_EOL;
         // Can't proceed in this region
+        $allMissingByRegion[$region] = $ruleIds;
+        $totals['missing'] += count($ruleIds);
+        continue;
+    } catch (Exception $e) {
+        echo "Unexpected error describing security group rules in {$region}: " . $e->getMessage() . PHP_EOL;
         $allMissingByRegion[$region] = $ruleIds;
         $totals['missing'] += count($ruleIds);
         continue;
@@ -205,7 +315,13 @@ foreach ($regionsMap as $region => $ruleIds) {
             }
         }
     } catch (AwsException $e) {
-        echo "Failed to update one or more rules in {$region}: " . $e->getAwsErrorMessage() . PHP_EOL;
+        $errorMsg = $e->getAwsErrorMessage();
+        $errorCode = $e->getAwsErrorCode();
+        $exceptionMsg = $e->getMessage();
+        echo "Failed to update one or more rules in {$region}:" . PHP_EOL;
+        echo "  Code: " . ($errorCode ?: 'unknown') . PHP_EOL;
+        echo "  Message: " . ($errorMsg ?: 'unknown') . PHP_EOL;
+        echo "  Exception: " . $exceptionMsg . PHP_EOL;
         // continue to next region
     }
 
