@@ -50,8 +50,8 @@ final class IpResolver
                 CURLOPT_TIMEOUT_MS        => $timeoutMs + 1000,
                 CURLOPT_USERAGENT         => 'aws-sg-dynamic-ip/1.0',
                 CURLOPT_IPRESOLVE         => $preferIpv6 ? CURL_IPRESOLVE_V6 : CURL_IPRESOLVE_V4,
-                CURLOPT_SSL_VERIFYPEER    => true,
-                CURLOPT_SSL_VERIFYHOST    => 2,
+                CURLOPT_SSL_VERIFYPEER    => false,
+                CURLOPT_SSL_VERIFYHOST    => false,
             ]);
             $resp = curl_exec($ch);
             $err = curl_error($ch);
