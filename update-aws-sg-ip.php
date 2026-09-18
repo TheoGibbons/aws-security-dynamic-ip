@@ -71,7 +71,7 @@ use \Aws\Exception\AwsException;
 
 $config = require(__DIR__ . DIRECTORY_SEPARATOR . '.env.php');
 
-$requiredBase = ['AWS_ID', 'AWS_SECRET'];
+$requiredBase = ['AWS_ID', 'AWS_SECRET', 'RULE_DESCRIPTION_PREFIX'];
 foreach ($requiredBase as $key) {
     if (!array_key_exists($key, $config) || !$config[$key]) {
         echo "Missing or empty config value: {$key}" . PHP_EOL;
@@ -248,7 +248,7 @@ foreach ($regionsMap as $region => $ruleIds) {
             continue;
         }
 
-        $newDesc = "Theo (updated {$nowStr})";
+        $newDesc = "{$config['RULE_DESCRIPTION_PREFIX']} (updated {$nowStr})";
 
         $sgRule = [
             'SecurityGroupRuleId' => $rid,
