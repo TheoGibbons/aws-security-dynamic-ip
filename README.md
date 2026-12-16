@@ -2,7 +2,17 @@
 
 Small PHP utility that detects your current external IPv4 and updates specified AWS Security Group inbound rule(s) to match it. Useful when your home IP is dynamic and you gate SSH/RDP or admin ports by IP.
 
-Features:
+## Download
+
+- [Download ZIP](https://github.com/TheoGibbons/aws-security-dynamic-ip/archive/refs/heads/main.zip) — the latest code, or clone the repo
+- [Install](#install) and [Usage](#usage) — set it up with Composer and your AWS credentials, then run it
+
+## Repo
+
+https://github.com/TheoGibbons/aws-security-dynamic-ip
+
+## Features
+
 - Detects your current public IPv4
 - Updates existing Security Group Rule IDs (does not add new rules)
 - Safe batching
